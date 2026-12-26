@@ -1,6 +1,6 @@
 # HR_Chat
 
-Chat interface built with **Streamlit** (frontend), **FastAPI** (backend), **all-MiniLM-L6-v2** local embeddings, **Supabase pgvector**, and **Supabase Auth**.
+Chat interface built with **Streamlit** (frontend), **FastAPI** (backend), **all-MiniLM-L6-v2** local embeddings, **Supabase pgvector**, and the **OpenCode inference API** (`deepseek-v4.1-flash-free`) for answer synthesis.
 
 ## Project Structure
 
@@ -8,15 +8,15 @@ Chat interface built with **Streamlit** (frontend), **FastAPI** (backend), **all
 HR_Chat/
 ├── backend/
 │   ├── __init__.py
-│   ├── main.py          # FastAPI app (/health, /api/auth/*, protected /api/chat)
-│   ├── auth.py          # Supabase Auth & JWT get_claims() verification dependency
+│   ├── main.py          # FastAPI app (/health, /api/chat) with startup preload
 │   ├── schemas.py       # Pydantic request/response models
 │   ├── embeddings.py    # all-MiniLM-L6-v2 embedding helper (384 dims)
-│   ├── vector_store.py  # Supabase pgvector schema, RLS & similarity search
+│   ├── vector_store.py  # Supabase pgvector schema, connection pool & similarity search
 │   ├── ingest.py        # Chunks & embeds data/knowledge-base into Supabase
-│   └── chat_service.py  # Retrieval-backed chat service
+│   ├── llm.py           # OpenCode inference API client (chat completions)
+│   └── chat_service.py  # Retrieval-backed chat service (excerpts -> LLM answer)
 ├── frontend/
-│   └── app.py           # Streamlit chat UI with Sign In / Sign Up gate
+│   └── app.py           # Streamlit chat UI
 ├── sql/
 │   └── init_pgvector.sql
 ├── data/
@@ -40,8 +40,8 @@ HR_Chat/
    ```
    Edit `.env` and set:
    - `DATABASE_URL` — Supabase Postgres URI (**Project Settings → Database → Connection string → URI**)
-   - `SUPABASE_URL` — Supabase Project URL (**Project Settings → API**)
-   - `SUPABASE_KEY` — Supabase Publishable (`sb_publishable_...`) or legacy `anon` key (**Project Settings → API**). Do **not** use `service_role` / secret keys.
+   - `OPENCODE_API_KEY` — OpenCode Console API key (`oc_sk_...`) from **https://opencode.ai/console → API keys**
+   - `LLM_MODEL` — model used for answer synthesis (default `deepseek-v4.1-flash-free`)
 
 3. **Ingest `data/knowledge-base` into Supabase pgvector:**
    ```sh
@@ -94,9 +94,10 @@ gcloud run deploy hr-chat-backend \
   --allow-unauthenticated \
   --memory=1Gi \
   --cpu=1 \
+  --cpu-boost \
   --min-instances=0 \
   --max-instances=2 \
-  --set-env-vars="DATABASE_URL=$DATABASE_URL,SUPABASE_URL=$SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY,EMBEDDING_MODEL=all-MiniLM-L6-v2"
+  --set-env-vars="DATABASE_URL=$DATABASE_URL,EMBEDDING_MODEL=all-MiniLM-L6-v2,OPENCODE_API_KEY=$OPENCODE_API_KEY,LLM_MODEL=deepseek-v4.1-flash-free"
 ```
 Copy the **Service URL** printed at the end (e.g., `https://hr-chat-backend-xxxx-uc.a.run.app`).
 

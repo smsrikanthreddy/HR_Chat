@@ -41,34 +41,3 @@ class HealthResponse(BaseModel):
 
     status: str = "ok"
     knowledge_base_ready: bool = False
-    auth_configured: bool = False
-
-
-class AuthCredentials(BaseModel):
-    """Email and password payload for signup/login."""
-
-    email: str = Field(..., min_length=3)
-    password: str = Field(..., min_length=6)
-
-
-class RefreshRequest(BaseModel):
-    """Refresh token payload."""
-
-    refresh_token: str = Field(..., min_length=1)
-
-
-class AuthenticatedUser(BaseModel):
-    """Authenticated user extracted from a verified Supabase JWT."""
-
-    id: str
-    email: str | None = None
-    role: str = "authenticated"
-
-
-class AuthResponse(BaseModel):
-    """Response returned by auth endpoints."""
-
-    access_token: str | None = None
-    refresh_token: str | None = None
-    user: AuthenticatedUser | None = None
-    message: str | None = None
