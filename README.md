@@ -124,3 +124,40 @@ gcloud run deploy hr-chat-frontend \
 
 ### 4. Restrict access to invited users
 In **Supabase Dashboard → Authentication → Sign In / Providers → Email** (or **Authentication → Settings**), disable **Allow new users to sign up**, then invite/create only your intended user accounts under **Authentication → Users**.
+
+
+## Strategy Decision: Chunking (`backend/ingest.py`)
+
+We evaluated three chunking strategies for `data/knowledge-base/*.md` and chose **Structure-Aware Markdown Chunking**.
+
+| Dimension | 1. Fixed-Size Chunking | 2. Recursive Character Splitting | 3. Structure-Aware Chunking (Chosen) |
+| :--- | :--- | :--- | :--- |
+| **Chunk boundary** | Hard character budget (`500` chars, `200` overlap), looking back for `\n\n`, `\n`, or `" "` | Ordered separators (`\n## `, `\n### `, `\n\n`, `\n`, `. `, `" "`, `""`) up to `1000` chars (`200` overlap) | Parses Markdown `#`–`######` headings (ignoring `#` inside code blocks) to split by logical section |
+| **Section awareness** | None — cuts mid-section or merges unrelated sections | Partial — splits on headings, but merges adjacent sections together up to `1000` chars | Full — each section is its own unit; only oversized sections (`> 1000` chars) split further on `\n\n` |
+| **Context / identity** | Lost after chunk 0 (no filename or heading attached) | Lost after chunk 0 unless the heading stayed at the top of the chunk | Preserved on **every** chunk via `Source:` and `Section:` heading breadcrumb |
+| **Metadata** | `source`, `doc_type` | `source`, `doc_type` | `source`, `doc_type`, `heading` |
+
+### Why Structure-Aware Wins on This Knowledge Base
+
+Using `employees/Alex Chen.md` as an example for the query *"What was Alex Chen's salary in 2023?"*:
+
+- **Fixed-Size (`500` chars):** `## Compensation History` near the end of the file lands in a later chunk without `# Alex Chen` or the section title, weakening `all-MiniLM-L6-v2` semantic matching.
+- **Recursive Character (`1000` chars):** Still drops the top-level `# Alex Chen` heading on later chunks and merges adjacent sections (e.g., `Annual Performance History` + `Compensation History` + `Other HR Notes`), diluting the embedding vector.
+- **Structure-Aware (`split_markdown_by_structure`):** Tracks the heading stack and prefixes every chunk with its document path and section breadcrumb:
+  ```text
+  Source: employees/Alex Chen.md
+  Section: HR Record > Alex Chen > Compensation History
+  ```
+  Every chunk stays self-identifying for vector retrieval and clean for LLM synthesis. Oversized sections (`> 1000` chars) are split on paragraph boundaries (`200`-char overlap) while repeating the `Source:` and `Section:` header on each piece.
+
+## Strategy Next Step
+
+Recommended retrieval improvements tailored to `data/knowledge-base` (`company/`, `products/`, `employees/`, `contracts/`):
+
+1. **Hybrid Search (`pgvector` + Postgres `tsvector`):** Combine semantic similarity (`all-MiniLM-L6-v2`) with full-text keyword matching via Reciprocal Rank Fusion so exact names (e.g., `Alex Chen.md` vs. `Alex Harper.md` vs. `Alex Thomson.md`, or `Carllm` vs. `Claimllm`) are matched accurately.
+2. **Parent-Document Retrieval:** Search at the structure-aware chunk level for precision, then pass the full parent `.md` file for the top 2–3 matched sources to the LLM so multi-section questions (e.g., `Summary` + `Compensation History`) never miss context.
+3. **Metadata Filtering by `doc_type`:** Route or filter queries by `company`, `employees`, `products`, or `contracts` to prevent unrelated documents from crowding out the top results.
+4. **Summary / Aggregation Indexing:** Maintain folder-level summary chunks (or prioritize `company/overview.md` and `company/about.md`) for count and list queries across employees, products, or contracts.
+5. **Two-Stage Cross-Encoder Reranking:** Retrieve `top_k = 15` candidates from Supabase and rerank down to `top_k = 4–5` with a lightweight cross-encoder before calling the LLM.
+
+**Priority:** Implement **Hybrid Search + Parent-Document Retrieval** in `backend/vector_store.py` first for the largest accuracy gain with minimal complexity.
