@@ -19,6 +19,10 @@ class ChatRequest(BaseModel):
         default_factory=list,
         description="Previous conversation turns for context.",
     )
+    thread_id: str | None = Field(
+        default=None,
+        description="Persistent conversation thread ID for LangGraph checkpointing.",
+    )
 
 
 class SourceDoc(BaseModel):
@@ -34,6 +38,7 @@ class ChatResponse(BaseModel):
 
     reply: str
     sources: list[SourceDoc] = Field(default_factory=list)
+    agent_steps: list[str] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):

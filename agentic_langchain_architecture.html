@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HR_Chat → Agentic Architecture with LangChain &amp; LangGraph</title>
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({ startOnLoad: true, theme: 'default' });
+  </script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .container {
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 40px 24px 80px;
+    }
+    header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 32px;
+      margin-bottom: 28px;
+    }
+    h1 { margin: 0 0 10px; font-size: 2rem; line-height: 1.25; }
+    h2 {
+      margin-top: 38px;
+      padding-bottom: 8px;
+      border-bottom: 2px solid var(--border);
+      font-size: 1.45rem;
+    }
+    h3 { margin-top: 24px; font-size: 1.15rem; color: #1e293b; }
+    p, li { color: var(--text); }
+    .subtitle { color: var(--muted); margin: 0; font-size: 1.05rem; }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px 28px;
+      margin-bottom: 22px;
+    }
+    section > h2:first-child { margin-top: 0; }
+    .mermaid {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin: 16px 0;
+      overflow-x: auto;
+      text-align: center;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 16px 0;
+      font-size: 0.94rem;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #f1f5f9; font-weight: 600; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 16px 18px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-size: 0.88rem;
+      line-height: 1.5;
+    }
+    pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+    }
+    .callout {
+      background: var(--accent-soft);
+      border-left: 4px solid var(--accent);
+      padding: 14px 16px;
+      border-radius: 0 8px 8px 0;
+      margin: 16px 0;
+      color: #1e3a8a;
+    }
+    .callout strong { color: #1e3a8a; }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 32px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>HR_Chat → Agentic Architecture with LangChain &amp; LangGraph</h1>
+      <p class="subtitle">
+        Detailed blueprint for evolving <strong>HR_Chat</strong> from a linear single-pass RAG pipeline into a
+        stateful, tool-using, multi-agent architecture while reusing <strong>Supabase Postgres + pgvector</strong>,
+        <strong>OpenRouter</strong>, <strong>FastAPI</strong>, <strong>Streamlit</strong>, and <strong>Cloud Run</strong>.
+      </p>
+    </header>
+
+    <section>
+      <h2>1. Current Architecture vs. Target Agentic Architecture</h2>
+
+      <h3>Current (Linear Single-Pass RAG)</h3>
+      <p>One fixed path runs for every question, regardless of complexity:</p>
+      <div class="mermaid">
+flowchart LR
+    U[Streamlit UI] -->|POST /api/chat| API[FastAPI backend/main.py]
+    API --> CS[chat_service.py]
+    CS --> EMB[all-MiniLM-L6-v2]
+    EMB --> DB[(Supabase pgvector\nhr_documents)]
+    DB -->|top_k=5 chunks| CS
+    CS -->|1 HTTP call| LLM[OpenRouter\nopenrouter/free]
+    LLM --> U
+      </div>
+      <ul>
+        <li>Cannot run <strong>SQL aggregations</strong> (e.g., <em>"How many employees are in San Francisco?"</em> or <em>"Count contracts per product"</em>).</li>
+        <li>Cannot <strong>decompose multi-hop questions</strong> into separate lookups (e.g., <em>"Compare Claimllm pricing with our active Claimllm contracts"</em>).</li>
+        <li>Cannot <strong>retry or reformulate</strong> a weak retrieval (e.g., <code>Alex Chen</code> vs. <code>Alex Harper</code> vs. <code>Alex Thomson</code>).</li>
+        <li>Stateless memory: only passes the last 6 raw chat turns inside the prompt.</li>
+        <li>No grounding/citation verification step before replying.</li>
+      </ul>
+
+      <h3>Target (Agentic Multi-Agent / Tool-Calling Architecture)</h3>
+      <div class="mermaid">
+flowchart TD
+    U["Streamlit UI (Chat + Sources + Agent Steps)"] -->|POST /api/chat or /api/chat/stream| API[FastAPI]
+    API --> LG["LangGraph Stateful Graph (Checkpointer: Supabase Postgres)"]
+
+    LG --> SUP["Supervisor / Orchestrator Agent (Query Classification &amp; Planning)"]
+
+    SUP -->|simple / factual / HR| HR_A[HR &amp; Company Agent]
+    SUP -->|contracts / pricing / renewal| CON_A[Contracts &amp; Products Agent]
+    SUP -->|counts / comparisons / lists| ANA_A[Analytics / SQL Agent]
+
+    subgraph Tools ["LangChain @tool Layer"]
+        T1["hybrid_search (pgvector + tsvector)"]
+        T2["get_parent_document (full .md file by source)"]
+        T3["filter_by_doc_type (company / employees / products / contracts)"]
+        T4["query_kb_sql (read-only aggregate queries)"]
+        T5["list_documents (entity &amp; filename lookup)"]
+    end
+
+    HR_A --> T1 &amp; T2 &amp; T3
+    CON_A --> T1 &amp; T2 &amp; T3 &amp; T5
+    ANA_A --> T4 &amp; T5
+
+    HR_A &amp; CON_A &amp; ANA_A --> SYN["Synthesizer Node (OpenRouter ChatOpenAI)"]
+    SYN --> VER{"Grounding &amp; Citation Verifier"}
+    VER -->|unsupported claim / missing source| SUP
+    VER -->|verified + citations| OUT["Structured Response (answer + sources + trace)"]
+    OUT --> U
+      </div>
+    </section>
+
+    <section>
+      <h2>2. Core Design Choices</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Layer</th>
+            <th>Package</th>
+            <th>Responsibility</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>LLM Interface</strong></td>
+            <td><code>langchain-openai</code></td>
+            <td>Wraps <strong>OpenRouter</strong> via <code>ChatOpenAI(base_url="https://openrouter.ai/api/v1", ...)</code> — swap between free/paid models with one env var.</td>
+          </tr>
+          <tr>
+            <td><strong>Tools &amp; Retrievers</strong></td>
+            <td><code>langchain-core</code></td>
+            <td>Defines typed <code>@tool</code> functions with Pydantic input schemas for tool calling.</td>
+          </tr>
+          <tr>
+            <td><strong>Vector Store</strong></td>
+            <td>Custom wrapper over <code>vector_store.py</code></td>
+            <td>Keeps your existing <code>hr_documents</code> table, <code>psycopg_pool</code>, and <code>prepare_threshold=None</code> PgBouncer fix intact.</td>
+          </tr>
+          <tr>
+            <td><strong>Agent Orchestration</strong></td>
+            <td><code>langgraph</code></td>
+            <td>Explicit stateful graph with loops (retry retrieval, verify citations), branching (route to specialist), and human-readable execution traces.</td>
+          </tr>
+          <tr>
+            <td><strong>Conversation Memory</strong></td>
+            <td><code>langgraph-checkpoint-postgres</code></td>
+            <td>Persists <code>thread_id</code> conversation state directly in your existing <strong>Supabase Postgres</strong> (zero extra Redis/DynamoDB cost).</td>
+          </tr>
+          <tr>
+            <td><strong>Observability (optional)</strong></td>
+            <td><code>langsmith</code></td>
+            <td>Traces every tool call, retrieved chunk, token count, latency, and verifier decision.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        <strong>Tip — Reusing OpenRouter cleanly:</strong> OpenRouter is OpenAI-compatible, so LangChain's <code>ChatOpenAI</code> works natively with tool calling—<strong>provided</strong> the chosen model supports function/tool calling. Configure a reliable tool-calling model via <code>OPENROUTER_MODEL</code> in <code>.env</code> and Cloud Run if <code>openrouter/free</code> routes to a model without tool support.
+      </div>
+    </section>
+
+    <section>
+      <h2>3. Agent State Schema (LangGraph)</h2>
+      <pre><code>from typing import Annotated, TypedDict
+from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
+
+
+class AgentState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+    user_query: str
+    intent: str                      # "hr" | "contracts" | "products" | "analytics" | "multi_hop" | "out_of_scope"
+    plan: list[str]                  # Sub-questions generated for multi-hop queries
+    retrieved_sources: list[dict]    # Deduplicated SourceDoc dicts with scores &amp; headings
+    draft_answer: str
+    verification_passed: bool
+    verification_feedback: str
+    retry_count: int                 # Hard cap (e.g. max 2) to control latency &amp; cost
+    agent_steps: list[str]           # Exposed to Streamlit UI for transparency</code></pre>
+    </section>
+
+    <section>
+      <h2>4. Specialized Agents &amp; Responsibilities</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Node / Agent</th>
+            <th>Role</th>
+            <th>Allowed Tools</th>
+            <th>When Invoked</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Supervisor / Router</strong></td>
+            <td>Classifies intent, rejects out-of-scope small talk, or decomposes multi-hop queries into sub-tasks.</td>
+            <td>None (structured output via Pydantic)</td>
+            <td>Every user turn (entry node).</td>
+          </tr>
+          <tr>
+            <td><strong>HR &amp; Company Agent</strong></td>
+            <td>Answers employee, career, culture, office, and restructuring questions.</td>
+            <td><code>hybrid_search_kb(doc_type="employees"|"company")</code>, <code>get_full_document</code>, <code>list_kb_documents</code></td>
+            <td>Queries mentioning employees, salaries, titles, careers, values, company history.</td>
+          </tr>
+          <tr>
+            <td><strong>Contracts &amp; Products Agent</strong></td>
+            <td>Answers product features, pricing tiers, roadmaps, and client contract terms/renewals.</td>
+            <td><code>hybrid_search_kb(doc_type="contracts"|"products")</code>, <code>get_full_document</code>, <code>list_kb_documents</code></td>
+            <td>Queries mentioning <code>Claimllm</code>, <code>Markellm</code>, <code>Rellm</code>, client names, renewals, pricing.</td>
+          </tr>
+          <tr>
+            <td><strong>Analytics / SQL Agent</strong></td>
+            <td>Handles exact counts, lists, grouping, and comparisons across the KB (no hallucinated arithmetic).</td>
+            <td><code>get_kb_summary</code> (read-only parameterized queries), <code>list_kb_documents</code></td>
+            <td>Queries with <em>"how many"</em>, <em>"list all"</em>, <em>"compare"</em>, <em>"total"</em>, <em>"average"</em>.</td>
+          </tr>
+          <tr>
+            <td><strong>Synthesizer</strong></td>
+            <td>Combines outputs from specialist agents into one concise, well-cited answer.</td>
+            <td>None</td>
+            <td>After all planned sub-tasks complete.</td>
+          </tr>
+          <tr>
+            <td><strong>Grounding Verifier</strong></td>
+            <td>Checks every factual claim against <code>retrieved_sources</code>; triggers one retry loop if unsupported.</td>
+            <td>None (structured output: <code>passed</code>, <code>feedback</code>)</td>
+            <td>Before returning final response (capped by <code>retry_count &lt;= 2</code>).</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>5. Tool Layer Design (<code>backend/tools/kb_tools.py</code>)</h2>
+      <ol>
+        <li><strong><code>hybrid_search_kb(query, doc_type=None, top_k=5)</code>:</strong> Combines <code>pgvector</code> cosine similarity (<code>all-MiniLM-L6-v2</code>) with Postgres <code>tsvector</code> keyword rank using <strong>Reciprocal Rank Fusion (RRF)</strong>. Solves exact-name collisions like <code>Alex Chen</code> vs. <code>Alex Harper</code> vs. <code>Alex Thomson</code>.</li>
+        <li><strong><code>get_full_document(source)</code>:</strong> Fetches the complete <code>.md</code> content ordered by <code>chunk_index</code> so multi-section questions (e.g., <code>Summary</code> + <code>Compensation History</code>) never miss context.</li>
+        <li><strong><code>list_kb_documents(doc_type=None, name_contains=None)</code>:</strong> Fast SQL <code>SELECT DISTINCT source, doc_type</code> lookup to verify exact entity/file names before searching.</li>
+        <li><strong><code>get_kb_summary(query_type, doc_type=None)</code>:</strong> Safe, whitelisted read-only aggregate actions (<code>count_by_doc_type</code>, <code>count_chunks</code>, <code>list_sources</code>).</li>
+      </ol>
+    </section>
+
+    <section>
+      <h2>6. Sequence Flow: Multi-Hop Query Example</h2>
+      <p><em>"Which clients use Claimllm, and what happens if GreenField Holdings wants to cancel its Markellm contract?"</em></p>
+      <div class="mermaid">
+sequenceDiagram
+    participant UI as Streamlit UI
+    participant API as FastAPI
+    participant SUP as Supervisor
+    participant CON as Contracts Agent
+    participant DB as Supabase pgvector
+    participant VER as Verifier
+
+    UI->>API: POST /api/chat {message, thread_id}
+    API->>SUP: Invoke LangGraph (load checkpoint)
+    SUP-->>SUP: Intent = multi_hop (2 sub-questions)
+    SUP->>CON: Sub-task 1: Clients using Claimllm
+    CON->>DB: list_kb_documents(doc_type="contracts", name_contains="Claimllm")
+    DB-->>CON: 7 contract filenames
+    SUP->>CON: Sub-task 2: GreenField Holdings cancellation
+    CON->>DB: get_full_document("contracts/Contract with GreenField Holdings for Markellm.md")
+    DB-->>CON: Full contract text (30-day written notice)
+    CON->>VER: Synthesized draft + cited sources
+    VER-->>VER: All claims grounded in sources (passed=true)
+    VER->>API: Save checkpoint + return {reply, sources, agent_steps}
+    API->>UI: Render answer + Relevant Documents + Trace expander
+      </div>
+    </section>
+
+    <section>
+      <h2>7. File-by-File Migration Plan</h2>
+      <pre><code>HR_Chat/
+├── backend/
+│   ├── main.py              # Pass thread_id, optional POST /api/chat/stream (SSE)
+│   ├── schemas.py           # thread_id on ChatRequest, agent_steps on ChatResponse
+│   ├── embeddings.py        # Reuse as-is (all-MiniLM-L6-v2, preloaded in lifespan)
+│   ├── vector_store.py      # hybrid_search(), get_parent_document(), list_documents(), query_kb_summary()
+│   ├── ingest.py            # Structure-aware Markdown chunking + tsvector index
+│   ├── llm.py               # OpenRouter ChatOpenAI factory (supports tool calling)
+│   ├── tools/
+│   │   ├── __init__.py
+│   │   └── kb_tools.py      # @tool wrappers around vector_store.py
+│   ├── agents/
+│   │   ├── __init__.py
+│   │   ├── agent.py         # Phase 2: ReAct agent + PostgresSaver checkpointer
+│   │   ├── state.py         # Phase 3: AgentState TypedDict
+│   │   ├── nodes.py         # Phase 3: supervisor, specialists, synthesizer, verifier
+│   │   └── graph.py         # Phase 3: Multi-agent StateGraph assembly
+│   └── chat_service.py      # Thin adapter calling agent with hybrid-search fallback
+├── frontend/
+│   └── app.py               # Persist thread_id + collapsible "Agent steps" expander
+└── requirements.backend.txt # langchain-core, langchain-openai, langgraph, langgraph-checkpoint-postgres</code></pre>
+    </section>
+
+    <section>
+      <h2>8. Guardrails, Cost &amp; Latency Controls</h2>
+      <ul>
+        <li><strong>Hard recursion &amp; retry limits:</strong> <code>recursion_limit=8</code> in LangGraph and <code>retry_count &lt;= 2</code> in the Verifier prevent runaway OpenRouter calls.</li>
+        <li><strong>Out-of-scope guardrail:</strong> Short-circuits unsupported questions (like Test #12 in <code>askQuestions.md</code>) without fabricating facts.</li>
+        <li><strong>Streaming to Streamlit:</strong> Optional SSE via FastAPI <code>StreamingResponse</code> + <code>graph.astream_events()</code> to show live progress.</li>
+        <li><strong>PgBouncer compatibility:</strong> Reuse <code>prepare_threshold=None</code> on the <code>psycopg</code> connection used by <code>PostgresSaver</code>.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>9. Recommended Phased Rollout</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Phase</th>
+            <th>Scope</th>
+            <th>Outcome</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Phase 1: Tool Layer &amp; Hybrid Search</strong></td>
+            <td>Add <code>tsvector</code> column + RRF <code>hybrid_search</code>, <code>get_parent_document</code>, and <code>list_documents</code> to <code>vector_store.py</code>.</td>
+            <td>Immediate retrieval accuracy boost before adding agents.</td>
+            <td>✅ Implemented</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2: Single ReAct Agent</strong></td>
+            <td>LangGraph <code>create_react_agent</code> using <code>ChatOpenAI</code> (OpenRouter) + KB tools + <code>PostgresSaver</code>.</td>
+            <td>Full tool calling, multi-hop queries, and persistent conversation memory.</td>
+            <td>✅ Implemented</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 3: Multi-Agent Supervisor + Verifier</strong></td>
+            <td>Split into Supervisor → HR / Contracts / Analytics specialists → Synthesizer → Grounding Verifier.</td>
+            <td>High accuracy on complex cross-document queries + self-correction loop.</td>
+            <td>Planned</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 4: Observability &amp; Streaming</strong></td>
+            <td>SSE streaming in FastAPI, richer reasoning panel in Streamlit, optional LangSmith tracing.</td>
+            <td>Production-grade UX, debugging, and regression testing.</td>
+            <td>Planned</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      HR_Chat Agentic Architecture Blueprint · Generated for local review and sharing
+    </footer>
+  </div>
+</body>
+</html>

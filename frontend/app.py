@@ -1,6 +1,7 @@
 """Streamlit chat UI for HR Chat."""
 
 import os
+import uuid
 import httpx
 import streamlit as st
 
@@ -14,9 +15,14 @@ def get_http_client() -> httpx.Client:
     return httpx.Client(timeout=REQUEST_TIMEOUT)
 
 
-def send_chat_message(base_url: str, message: str, history: list[dict]) -> dict:
+def send_chat_message(
+    base_url: str,
+    message: str,
+    history: list[dict],
+    thread_id: str | None = None,
+) -> dict:
     """Send a chat turn to the FastAPI /api/chat endpoint."""
-    payload = {"message": message, "history": history}
+    payload = {"message": message, "history": history, "thread_id": thread_id}
     client = get_http_client()
     response = client.post(
         f"{base_url}/api/chat",
@@ -37,6 +43,7 @@ def render_top_bar() -> None:
         if st.button("Clear chat", use_container_width=True):
             st.session_state.messages = []
             st.session_state.latest_sources = []
+            st.session_state.thread_id = str(uuid.uuid4())
             st.rerun()
 
 
@@ -66,6 +73,7 @@ def main() -> None:
     for key, default in (
         ("messages", []),
         ("latest_sources", []),
+        ("thread_id", str(uuid.uuid4())),
     ):
         if key not in st.session_state:
             st.session_state[key] = default
@@ -84,6 +92,10 @@ def main() -> None:
             for msg in st.session_state.messages:
                 with st.chat_message(msg["role"]):
                     st.markdown(msg["content"])
+                    if msg["role"] == "assistant" and msg.get("steps"):
+                        with st.expander("Agent steps", expanded=False):
+                            for step in msg["steps"]:
+                                st.markdown(f"- {step}")
 
         prompt = st.chat_input("Ask an HR question...")
 
@@ -101,20 +113,32 @@ def main() -> None:
             with st.chat_message("user"):
                 st.markdown(prompt)
             with st.chat_message("assistant"):
-                with st.spinner("Searching knowledge base..."):
+                with st.spinner("Thinking & searching knowledge base..."):
                     try:
-                        data = send_chat_message(BACKEND_URL, prompt, history_payload)
+                        data = send_chat_message(
+                            BACKEND_URL,
+                            prompt,
+                            history_payload,
+                            thread_id=st.session_state.thread_id,
+                        )
                         reply = data.get("reply", "")
                         sources = data.get("sources", [])
+                        steps = data.get("agent_steps", [])
                     except httpx.ReadTimeout:
                         reply = "The backend timed out after 60s (possibly cold-starting). Please try again."
                         sources = []
+                        steps = []
                     except Exception as exc:
                         reply = f"Error: {exc}"
                         sources = []
+                        steps = []
                 st.markdown(reply)
+                if steps:
+                    with st.expander("Agent steps", expanded=False):
+                        for step in steps:
+                            st.markdown(f"- {step}")
 
-        st.session_state.messages.append({"role": "assistant", "content": reply})
+        st.session_state.messages.append({"role": "assistant", "content": reply, "steps": steps})
         st.session_state.latest_sources = sources
         st.rerun()
 

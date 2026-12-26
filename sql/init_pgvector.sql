@@ -11,12 +11,17 @@ CREATE TABLE IF NOT EXISTS hr_documents (
     content TEXT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     embedding VECTOR(384) NOT NULL,
+    search_vector TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', content)) STORED,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS hr_documents_embedding_idx
     ON hr_documents
     USING hnsw (embedding vector_cosine_ops);
+
+CREATE INDEX IF NOT EXISTS hr_documents_search_vector_idx
+    ON hr_documents
+    USING gin (search_vector);
 
 -- Enable Row Level Security (RLS) on exposed public table
 ALTER TABLE hr_documents ENABLE ROW LEVEL SECURITY;

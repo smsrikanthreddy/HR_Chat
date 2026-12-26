@@ -80,8 +80,16 @@ def init_schema() -> None:
                     content TEXT NOT NULL,
                     metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                     embedding VECTOR({EMBEDDING_DIMENSIONS}) NOT NULL,
+                    search_vector TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', content)) STORED,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+                """
+            )
+            cur.execute(
+                f"""
+                ALTER TABLE {TABLE_NAME}
+                    ADD COLUMN IF NOT EXISTS search_vector TSVECTOR
+                    GENERATED ALWAYS AS (to_tsvector('english', content)) STORED;
                 """
             )
             cur.execute(
@@ -89,6 +97,13 @@ def init_schema() -> None:
                 CREATE INDEX IF NOT EXISTS {TABLE_NAME}_embedding_idx
                     ON {TABLE_NAME}
                     USING hnsw (embedding vector_cosine_ops);
+                """
+            )
+            cur.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS {TABLE_NAME}_search_vector_idx
+                    ON {TABLE_NAME}
+                    USING gin (search_vector);
                 """
             )
             cur.execute(f"ALTER TABLE {TABLE_NAME} ENABLE ROW LEVEL SECURITY;")
@@ -167,24 +182,217 @@ def count_documents() -> int:
         return 0
 
 
-def search_similar(query: str, top_k: int = 5) -> list[SourceDoc]:
+def search_similar(query: str, top_k: int = 5, doc_type: str | None = None) -> list[SourceDoc]:
     """Retrieve the top-k most similar chunks from Supabase pgvector."""
     if not get_database_url():
         return []
     query_vec = embed_query(query)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT source, content, 1 - (embedding <=> %s::vector) AS score
-                FROM {TABLE_NAME}
-                ORDER BY embedding <=> %s::vector
-                LIMIT %s;
-                """,
-                (query_vec, query_vec, top_k),
-            )
+            if doc_type:
+                cur.execute(
+                    f"""
+                    SELECT source, content, 1 - (embedding <=> %s::vector) AS score
+                    FROM {TABLE_NAME}
+                    WHERE doc_type = %s
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT %s;
+                    """,
+                    (query_vec, doc_type, query_vec, top_k),
+                )
+            else:
+                cur.execute(
+                    f"""
+                    SELECT source, content, 1 - (embedding <=> %s::vector) AS score
+                    FROM {TABLE_NAME}
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT %s;
+                    """,
+                    (query_vec, query_vec, top_k),
+                )
             results = cur.fetchall()
     return [
         SourceDoc(source=row[0], snippet=row[1], score=float(row[2]))
         for row in results
     ]
+
+
+def hybrid_search(
+    query: str,
+    doc_type: str | None = None,
+    top_k: int = 5,
+    candidate_k: int = 20,
+    rrf_k: int = 60,
+) -> list[SourceDoc]:
+    """Combine pgvector cosine similarity and Postgres tsvector search using Reciprocal Rank Fusion."""
+    if not get_database_url():
+        return []
+    query_vec = embed_query(query)
+    where_clause = "WHERE doc_type = %s" if doc_type else ""
+    params_vec: list = [query_vec]
+    if doc_type:
+        params_vec.append(doc_type)
+    params_vec.extend([query_vec, candidate_k])
+
+    fts_filter = "AND doc_type = %s" if doc_type else ""
+    params_fts: list = [query]
+    if doc_type:
+        params_fts.append(doc_type)
+    params_fts.extend([query, query, candidate_k])
+
+    sql = f"""
+        WITH vec_matches AS (
+            SELECT
+                id,
+                source,
+                content,
+                1 - (embedding <=> %s::vector) AS cosine_score,
+                ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS rank_vec
+            FROM {TABLE_NAME}
+            {where_clause}
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        ),
+        fts_matches AS (
+            SELECT
+                id,
+                source,
+                content,
+                ROW_NUMBER() OVER (
+                    ORDER BY ts_rank_cd(search_vector, websearch_to_tsquery('english', %s)) DESC
+                ) AS rank_fts
+            FROM {TABLE_NAME}
+            WHERE search_vector @@ websearch_to_tsquery('english', %s)
+            {fts_filter}
+            LIMIT %s
+        )
+        SELECT
+            COALESCE(v.source, f.source) AS source,
+            COALESCE(v.content, f.content) AS content,
+            (
+                COALESCE(1.0 / (%s + v.rank_vec), 0.0) +
+                COALESCE(1.0 / (%s + f.rank_fts), 0.0)
+            ) AS rrf_score
+        FROM vec_matches v
+        FULL OUTER JOIN fts_matches f ON v.id = f.id
+        ORDER BY rrf_score DESC
+        LIMIT %s;
+    """
+    params: list = [query_vec]
+    if doc_type:
+        params.append(doc_type)
+    params.extend([query_vec, candidate_k, query, query])
+    if doc_type:
+        params.append(doc_type)
+    params.extend([candidate_k, rrf_k, rrf_k, top_k])
+
+    try:
+        with get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                results = cur.fetchall()
+    except psycopg.Error:
+        # Fallback cleanly if search_vector column has not been migrated yet.
+        return search_similar(query=query, top_k=top_k, doc_type=doc_type)
+
+    return [
+        SourceDoc(source=row[0], snippet=row[1], score=float(row[2]))
+        for row in results
+    ]
+
+
+def get_parent_document(source: str) -> str:
+    """Return the full concatenated content of a document by its relative source path."""
+    if not get_database_url():
+        return ""
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT content
+                FROM {TABLE_NAME}
+                WHERE source = %s
+                ORDER BY chunk_index ASC;
+                """,
+                (source,),
+            )
+            rows = cur.fetchall()
+    if not rows:
+        return ""
+    return "\n\n---\n\n".join(row[0] for row in rows)
+
+
+def list_documents(doc_type: str | None = None, name_contains: str | None = None) -> list[dict[str, str]]:
+    """List distinct knowledge-base documents, optionally filtered by doc_type or substring."""
+    if not get_database_url():
+        return []
+    clauses: list[str] = []
+    params: list[str] = []
+    if doc_type:
+        clauses.append("doc_type = %s")
+        params.append(doc_type)
+    if name_contains:
+        clauses.append("source ILIKE %s")
+        params.append(f"%{name_contains}%")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT DISTINCT source, doc_type
+                FROM {TABLE_NAME}
+                {where_sql}
+                ORDER BY doc_type, source;
+                """,
+                tuple(params),
+            )
+            rows = cur.fetchall()
+    return [{"source": row[0], "doc_type": row[1]} for row in rows]
+
+
+def query_kb_summary(query_type: str, doc_type: str | None = None) -> dict:
+    """Execute safe, whitelisted read-only aggregate queries over hr_documents."""
+    if not get_database_url():
+        return {"error": "DATABASE_URL is not configured."}
+
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            if query_type == "count_by_doc_type":
+                cur.execute(
+                    f"""
+                    SELECT doc_type, COUNT(DISTINCT source) AS doc_count, COUNT(*) AS chunk_count
+                    FROM {TABLE_NAME}
+                    GROUP BY doc_type
+                    ORDER BY doc_type;
+                    """
+                )
+                return {
+                    "query_type": query_type,
+                    "results": [
+                        {"doc_type": r[0], "documents": int(r[1]), "chunks": int(r[2])}
+                        for r in cur.fetchall()
+                    ],
+                }
+            if query_type == "count_chunks":
+                if doc_type:
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE doc_type = %s;",
+                        (doc_type,),
+                    )
+                else:
+                    cur.execute(f"SELECT COUNT(*) FROM {TABLE_NAME};")
+                return {
+                    "query_type": query_type,
+                    "doc_type": doc_type,
+                    "chunks": int(cur.fetchone()[0]),
+                }
+            if query_type == "list_sources":
+                docs = list_documents(doc_type=doc_type)
+                return {
+                    "query_type": query_type,
+                    "doc_type": doc_type,
+                    "count": len(docs),
+                    "sources": [d["source"] for d in docs],
+                }
+
+    return {"error": f"Unsupported query_type: {query_type}"}

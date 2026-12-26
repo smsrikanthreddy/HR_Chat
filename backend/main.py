@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.agents.agent import close_agent
 from backend.chat_service import generate_reply
 from backend.embeddings import get_embedding_model
 from backend.schemas import ChatRequest, ChatResponse, HealthResponse
@@ -22,13 +23,14 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        close_agent()
         close_pool()
 
 
 app = FastAPI(
     title="HR Chat API",
-    description="Backend API for HR Chat with pgvector retrieval.",
-    version="0.4.0",
+    description="Agentic HR Chat API with LangGraph, hybrid pgvector search, and OpenRouter.",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -53,4 +55,8 @@ def health_check() -> HealthResponse:
 @app.post("/api/chat", response_model=ChatResponse, tags=["chat"])
 def chat(request: ChatRequest) -> ChatResponse:
     """Process a user chat message and return an assistant reply."""
-    return generate_reply(message=request.message, history=request.history)
+    return generate_reply(
+        message=request.message,
+        history=request.history,
+        thread_id=request.thread_id,
+    )
